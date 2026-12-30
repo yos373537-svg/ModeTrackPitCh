@@ -1,0 +1,26 @@
+name: Compilar Windows
+on: [push, workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Probar el motor
+        shell: bash
+        run: |
+          g++ -O2 -std=c++17 -static tests.cpp -o tests.exe
+          ./tests.exe
+
+      - name: Configurar
+        run: cmake -B build -A x64 -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+
+      - name: Compilar
+        run: cmake --build build --config Release --parallel 2
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ModeTrackPitCh-Windows
+          path: build/PitCh_artefacts/Release/
+          if-no-files-found: error
