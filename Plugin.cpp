@@ -5,6 +5,15 @@ static const juce::Colour orange(0xffff8a00),panel(0xff17181b);
 static String noteName(int m){return juce::MidiMessage::getMidiNoteName(m,true,true,4);}
 
 
+// Remuestreo sinc con ventana: filtra al bajar la frecuencia para evitar aliasing.
+static std::vector<float> resample(const std::vector<float>&x,double from,double to){
+ if(from==to)return x;const double step=from/to,fc=std::min(1.0,to/from),pi=3.14159265358979;const int half=int(16/fc);
+ std::vector<float>y(size_t(x.size()/step));
+ for(size_t i=0;i<y.size();++i){const double p=i*step;const long c=(long)p;double a=0,w=0;
+  for(long j=c-half;j<=c+half;++j){const double d=(j-p),u=d/(half+1);if(std::abs(u)>=1)continue;
+   const double h=(d==0?1:std::sin(pi*fc*d)/(pi*fc*d))*(.5+.5*std::cos(pi*u));w+=h;if(j>=0&&j<(long)x.size())a+=h*x[j];}
+  y[i]=float(a/w);}
+ return y;}
 // El procesador guarda audio, notas e historial: cerrar la ventana no pierde nada.
 struct Processor:juce::AudioProcessor,juce::Timer{
  mt::Audio original,current;mt::Track track;std::vector<std::vector<mt::Note>>undo,redo;
@@ -12,10 +21,55 @@ struct Processor:juce::AudioProcessor,juce::Timer{
  std::atomic<long>play{0};std::atomic<int>cap{0},revision{0};std::atomic<bool>stopReq{false},rolling{false};
  juce::AudioBuffer<float>rec;juce::int64 recStart=0;int recLen=0,keyId=1,scaleId=1;double startSec=0,peak=1;float lastGain=1;
  juce::AudioParameterFloat*gain;juce::AudioParameterBool*bypass;juce::ThreadPool pool{1};
+ std::atomic<bool>preview{false},loop{false},exporting{false},cancel{false};std::atomic<double>pos{0},bpm{120};std::atomic<long>selA{0},selB{0};
+ juce::String status;int statusId=0;
+ void say(const juce::String&t){status=t;++statusId;}
+ void play_(){preview=true;} void pause(){preview=false;}
+ void stop(){preview=false;pos=(double)selA;play=selA.load();}
+ void importFile(const juce::File&file){
+  if(cap!=0||exporting){say("Espera a que termine la tarea actual");return;}
+  cap=4;preview=false;say("Importando y analizando...");juce::WeakReference<Processor>self(this);
+  pool.addJob([self,file]{
+   juce::AudioFormatManager f;f.registerBasicFormats();std::unique_ptr<juce::AudioFormatReader>r(f.createReaderFor(file));
+   mt::Audio a;double sr=0;
+   if(r&&r->sampleRate>=8000&&r->sampleRate<=192000&&r->numChannels>0&&r->lengthInSamples>r->sampleRate/2&&r->lengthInSamples<=r->sampleRate*300){
+    sr=r->sampleRate;juce::AudioBuffer<float>b((int)std::min(2u,r->numChannels),(int)r->lengthInSamples);
+    if(r->read(&b,0,b.getNumSamples(),0,true,true))for(int c=0;c<b.getNumChannels();++c)a.emplace_back(b.getReadPointer(c),b.getReadPointer(c)+b.getNumSamples());}
+   mt::Track t;if(!a.empty())t=mt::analyze(a,sr);
+   juce::MessageManager::callAsync([self,a,t]{if(!self)return;
+    if(a.empty())self->say("Archivo no valido (WAV, AIFF o MP3 de 0.5 s a 5 min)");
+    else{self->startSec=0;self->selA=self->selB=0;self->pos=0;self->play=0;self->load(a,t);self->encode();self->snapshot();self->say("Audio importado");}
+    self->cap=0;});});}
+ // rate 0 y channels 0 conservan los del original
+ void exportWav(juce::File file,int bits,double rate,int channels){
+  if(current.empty()||exporting||cap!=0)return;
+  exporting=true;cancel=false;say("Exportando...");
+  mt::Audio a=current;const double from=track.sr,to=rate>0?rate:from;const float g=juce::Decibels::decibelsToGain(gain->get());
+  juce::WeakReference<Processor>self(this);auto*stop_=&cancel;
+  pool.addJob([self,stop_,a,from,to,bits,channels,file,g]()mutable{
+   if(channels==1&&a.size()>1){for(size_t i=0;i<a[0].size();++i)a[0][i]=.5f*(a[0][i]+a[1][i]);a.resize(1);}
+   if(channels==2&&a.size()==1)a.push_back(a[0]);
+   for(auto&c:a){if(*stop_)break;c=resample(c,from,to);for(auto&v:c)v*=g;}
+   bool ok=false;{juce::TemporaryFile tmp(file);
+    if(auto os=tmp.getFile().createOutputStream()){juce::WavAudioFormat wav;
+     if(auto*w=wav.createWriterFor(os.get(),to,(unsigned)a.size(),bits,{},0)){os.release();std::unique_ptr<juce::AudioFormatWriter>owner(w);
+      ok=true;const size_t n=a[0].size();
+      for(size_t i=0;ok&&i<n;i+=8192){const float*p[2]{a[0].data()+i,a.back().data()+i};
+       ok=!*stop_&&w->writeFromFloatArrays(p,(int)a.size(),(int)std::min<size_t>(8192,n-i));}}}
+    ok=ok&&tmp.overwriteTargetFileWithTemporary();}
+   const bool stopped=*stop_;
+   juce::MessageManager::callAsync([self,ok,stopped]{if(self){self->exporting=false;self->say(ok?"Exportado":stopped?"Exportacion cancelada":"Error al exportar");}});});}
+ bool exportMidi(const juce::File&file){
+  juce::MidiMessageSequence q;q.addEvent(juce::MidiMessage::tempoMetaEvent(int(6e7/bpm)),0);
+  auto tick=[&](int f){return (startSec+f*track.hop/track.sr)*bpm/60*960;};
+  for(auto&n:track.notes){const int k=juce::jlimit(0,127,(int)std::lround(n.midi+n.offset));
+   q.addEvent(juce::MidiMessage::noteOn(1,k,(juce::uint8)100),tick(n.a));q.addEvent(juce::MidiMessage::noteOff(1,k),tick(n.b));}
+  q.updateMatchedPairs();juce::MidiFile m;m.setTicksPerQuarterNote(960);m.addTrack(q);
+  file.deleteFile();juce::FileOutputStream os(file);return os.openedOk()&&m.writeTo(os);}
  Processor():AudioProcessor(BusesProperties().withInput("In",juce::AudioChannelSet::stereo()).withOutput("Out",juce::AudioChannelSet::stereo())){
   addParameter(gain=new juce::AudioParameterFloat({"gain",1},"Output Gain",juce::NormalisableRange<float>(-24,24,.1f),0));
   addParameter(bypass=new juce::AudioParameterBool({"bypass",1},"Bypass",false));startTimerHz(20);}
- ~Processor()override{stopTimer();pool.removeAllJobs(true,20000);}
+ ~Processor()override{stopTimer();cancel=true;pool.removeAllJobs(true,20000);}
  void capture(){
   if(cap==0){rec.setSize(2,int(getSampleRate()*300));recLen=0;stopReq=false;cap=1;}
   else if(cap==1)cap=0;else if(cap==2)stopReq=true;}
@@ -23,6 +77,8 @@ struct Processor:juce::AudioProcessor,juce::Timer{
   juce::ScopedNoDenormals nd;const int n=b.getNumSamples(),ch=std::min(2,b.getNumChannels());
   bool on=false;juce::int64 t=0;
   if(auto*h=getPlayHead())if(auto p=h->getPosition())if(auto ts=p->getTimeInSamples()){on=p->getIsPlaying();t=*ts;}
+  if(auto*h=getPlayHead())if(auto p=h->getPosition())if(auto q=p->getBpm())bpm=*q;
+  if(on||cap!=0)preview=false;
   rolling=on;
   if(cap==1&&on){recStart=t;cap=2;}
   if(cap==2){
@@ -34,6 +90,16 @@ struct Processor:juce::AudioProcessor,juce::Timer{
     const double x=(double(t+i)/getSampleRate()-startSec)*track.sr;if(x<0||x+1>=current[0].size())continue;
     const long j=(long)x;play=j;
     for(int c=0;c<ch;++c){auto&d=current[std::min<size_t>(c,current.size()-1)];b.setSample(c,i,d[j]+float(x-j)*(d[j+1]-d[j]));}}}
+  else if(cap==0&&preview){
+   const juce::SpinLock::ScopedTryLockType l(lock);
+   if(l.isLocked()&&!current.empty()){
+    auto&src=bypass->get()?original:current;const long len=(long)src[0].size(),a=selA,e=selB>a?std::min(selB.load(),len):len;
+    const double step=track.sr/getSampleRate(),fadeLen=track.sr*.005;double x=pos;if(x<a||x>=e)x=a;b.clear();
+    for(int i=0;i<n;++i,x+=step){
+     if(x>=e-1){x=a;if(!loop){preview=false;break;}}
+     const long j=(long)x;const float g=(float)juce::jlimit(0.0,1.0,std::min(x-a,e-1-x)/fadeLen);
+     for(int c=0;c<ch;++c){auto&d=src[std::min<size_t>(c,src.size()-1)];b.setSample(c,i,g*(d[j]+float(x-j)*(d[j+1]-d[j])));}}
+    pos=x;play=(long)x;}}
   const float g=bypass->get()?1.f:juce::Decibels::decibelsToGain(gain->get());b.applyGainRamp(0,n,lastGain,g);lastGain=g;}
  void timerCallback()override{
   if(cap!=3)return;
@@ -99,14 +165,15 @@ struct Processor:juce::AudioProcessor,juce::Timer{
  JUCE_DECLARE_WEAK_REFERENCEABLE(Processor)
 };
 
-struct Main:juce::AudioProcessorEditor,juce::Timer{
+struct Main:juce::AudioProcessorEditor,juce::Timer,juce::FileDragAndDropTarget{
  Processor&p;mt::Audio&original,&current;mt::Track&track;std::vector<std::vector<mt::Note>>&undo,&redo;std::atomic<long>&play;
- std::set<int>sel;int seen=-1;long shown=0;
+ std::set<int>sel;int seenStatus=0;bool waveDrag=false;double waveFrom=0;
+ juce::TextButton in{"Importar"},pl{"Play"},pa{"Pause"},sp{"Stop"},lp{"Loop"},ps{"Seleccion"},un{"Undo"},rd{"Redo"},by{"Bypass"},md{"MIDI"};juce::ComboBox bits,rate,chans;int seen=-1;long shown=0;
  juce::TextButton open{"Capturar"},save{"Exportar WAV"},snap{"Snap a escala"},fit{"Ajustar seleccion"};
  juce::ComboBox key,scale;juce::Slider flat;juce::Label info;
  std::unique_ptr<juce::FileChooser>chooser;
  double viewStart=0,viewLen=8,dragY=0;int lo=48,hi=72;std::vector<mt::Note>before;bool busy=false;
- static constexpr int top=96,left=50;
+ static constexpr int top=150,left=50;
  Main(Processor&pr):AudioProcessorEditor(pr),p(pr),original(pr.original),current(pr.current),track(pr.track),undo(pr.undo),redo(pr.redo),play(pr.play){
   for(auto*c:std::initializer_list<juce::Component*>{&open,&save,&snap,&fit,&key,&scale,&flat,&info})addAndMakeVisible(c);
   for(auto*c:std::initializer_list<juce::Component*>{&open,&save,&snap,&fit,&flat})c->setWantsKeyboardFocus(false);
@@ -121,7 +188,23 @@ struct Main:juce::AudioProcessorEditor,juce::Timer{
   flat.onDragEnd=[this]{commit();};
   open.onClick=[this]{p.capture();};save.onClick=[this]{exportWav();};
   fit.onClick=[this]{before=track.notes;for(int i:sel){auto&n=track.notes[i];n.offset=nearest(n.midi+n.offset)-n.midi;}commit();};
-  setWantsKeyboardFocus(true);setResizable(true,true);setResizeLimits(900,450,3000,1800);setSize(1100,600);startTimerHz(30);}
+  setWantsKeyboardFocus(true);for(auto*c:std::initializer_list<juce::Component*>{&in,&pl,&pa,&sp,&lp,&ps,&un,&rd,&by,&md,&bits,&rate,&chans}){addAndMakeVisible(c);c->setWantsKeyboardFocus(false);}
+  bits.addItemList({"16-bit","24-bit","32 float"},1);bits.setSelectedId(2);
+  rate.addItemList({"Hz orig.","44.1k","48k","88.2k","96k"},1);rate.setSelectedId(1);
+  chans.addItemList({"Can. orig.","Mono","Stereo"},1);chans.setSelectedId(1);
+  lp.setClickingTogglesState(true);by.setClickingTogglesState(true);
+  for(auto*c:{&lp,&by})c->setColour(juce::TextButton::buttonOnColourId,orange.darker());
+  in.onClick=[this]{chooser=std::make_unique<juce::FileChooser>("Importar audio",juce::File(),"*.wav;*.aif;*.aiff;*.mp3");
+   chooser->launchAsync(juce::FileBrowserComponent::openMode|juce::FileBrowserComponent::canSelectFiles,[this](const juce::FileChooser&c){if(c.getResult().existsAsFile())p.importFile(c.getResult());});};
+  pl.onClick=[this]{p.play_();};pa.onClick=[this]{p.pause();};sp.onClick=[this]{p.stop();repaint();};
+  lp.onClick=[this]{p.loop=lp.getToggleState();};
+  ps.onClick=[this]{if(sel.empty())return;p.selA=(long)track.notes[*sel.begin()].a*track.hop;p.selB=(long)track.notes[*sel.rbegin()].b*track.hop;p.pos=(double)p.selA;p.play_();repaint();};
+  un.onClick=[this]{if(!busy)history(undo,redo);};rd.onClick=[this]{if(!busy)history(redo,undo);};
+  by.onClick=[this]{*p.bypass=by.getToggleState();};
+  md.onClick=[this]{if(track.notes.empty())return;chooser=std::make_unique<juce::FileChooser>("Exportar MIDI",juce::File(),"*.mid");
+   chooser->launchAsync(juce::FileBrowserComponent::saveMode|juce::FileBrowserComponent::warnAboutOverwriting,[this](const juce::FileChooser&c){
+    if(c.getResult()!=juce::File())p.say(p.exportMidi(c.getResult().withFileExtension("mid"))?"MIDI exportado":"Error al exportar MIDI");});};
+  setResizable(true,true);setResizeLimits(900,450,3000,1800);setSize(1100,600);startTimerHz(30);}
  int nearest(double m){return mt::nearestNote(m,key.getSelectedId()-1,mt::scales[scale.getSelectedId()-1]);}
  void rerender(){p.rerender();}
  void commit(){
@@ -131,19 +214,15 @@ struct Main:juce::AudioProcessorEditor,juce::Timer{
  void history(std::vector<std::vector<mt::Note>>&from,std::vector<std::vector<mt::Note>>&to){
   if(from.empty())return;to.push_back(track.notes);track.notes=from.back();from.pop_back();sel.clear();rerender();p.snapshot();repaint();}
  void exportWav(){
+  if(p.exporting){p.cancel=true;return;}
   if(current.empty())return;
-  chooser=std::make_unique<juce::FileChooser>("Exportar",juce::File(),"*.wav");
+  chooser=std::make_unique<juce::FileChooser>("Exportar audio afinado",juce::File(),"*.wav");
   chooser->launchAsync(juce::FileBrowserComponent::saveMode|juce::FileBrowserComponent::warnAboutOverwriting,[this](const juce::FileChooser&c){
-   if(c.getResult()==juce::File())return;
-   auto file=c.getResult().withFileExtension("wav");juce::TemporaryFile tmp(file);bool ok=false;
-   if(auto os=tmp.getFile().createOutputStream()){
-    juce::WavAudioFormat wav;
-    if(auto*w=wav.createWriterFor(os.get(),track.sr,(unsigned)current.size(),24,{},0)){
-     os.release();std::unique_ptr<juce::AudioFormatWriter>owner(w);
-     std::vector<const float*>p;for(auto&ch:current)p.push_back(ch.data());
-     ok=w->writeFromFloatArrays(p.data(),(int)p.size(),(int)current[0].size());}}
-   ok=ok&&tmp.overwriteTargetFileWithTemporary();
-   info.setText(ok?"Exportado (24-bit)":"Error al exportar",juce::dontSendNotification);});}
+   const double rates[]{0,44100,48000,88200,96000};const int depth[]{16,24,32};
+   if(c.getResult()!=juce::File())p.exportWav(c.getResult().withFileExtension("wav"),depth[bits.getSelectedItemIndex()],rates[rate.getSelectedItemIndex()],chans.getSelectedItemIndex());});}
+ bool isInterestedInFileDrag(const juce::StringArray&f)override{return f.size()==1&&juce::File(f[0]).hasFileExtension("wav;aif;aiff;mp3");}
+ void filesDropped(const juce::StringArray&f,int,int)override{p.importFile(juce::File(f[0]));}
+ double sampleAt(float x)const{return juce::jlimit(0.0,current.empty()?0.0:(double)current[0].size(),(viewStart+(x-left)/(getWidth()-left)*viewLen)*track.sr);}
  float rowH()const{return float(getHeight()-top)/(hi-lo+1);}
  float yOf(double m)const{return top+float(hi-m)*rowH();}
  float xOf(double sec)const{return left+float((sec-viewStart)/viewLen)*(getWidth()-left);}
@@ -165,10 +244,18 @@ struct Main:juce::AudioProcessorEditor,juce::Timer{
    g.setColour(juce::Colours::white);g.strokePath(curve,juce::PathStrokeType(1.5f));}
   g.setColour(juce::Colours::white);g.fillRect(xOf(play/track.sr),(float)top,1.5f,(float)getHeight());
   g.setColour(panel);g.fillRect(0,0,getWidth(),top);
+  if(!current.empty()){
+   if(p.selB>p.selA){g.setColour(orange.withAlpha(.25f));const float x1=xOf(p.selA/track.sr);g.fillRect(x1,112.f,xOf(p.selB/track.sr)-x1,36.f);}
+   g.setColour(orange);const long len=(long)current[0].size();
+   for(int x=left;x<getWidth();++x){const long a=(long)sampleAt((float)x),e=std::min(len,(long)sampleAt(x+1.f));float peak=0;
+    for(long i=a;i<e;i+=std::max(1L,(e-a)/64))peak=std::max(peak,std::abs(current[0][i]));
+    g.drawVerticalLine(x,130-18*std::min(1.f,peak),131+18*std::min(1.f,peak));}
+   g.setColour(juce::Colours::white);g.fillRect(xOf(play/track.sr),112.f,1.5f,36.f);}
   g.setColour(orange);g.setFont(22);g.drawText("ModeTrack PitCh",8,4,240,34,juce::Justification::centredLeft);}
  void resized()override{
   int x=250;for(auto*b:{&open,&save,&fit,&snap}){b->setBounds(x,8,130,28);x+=138;}
-  key.setBounds(8,48,70,26);scale.setBounds(84,48,170,26);flat.setBounds(264,48,300,26);info.setBounds(574,48,getWidth()-580,26);}
+  key.setBounds(8,48,70,26);scale.setBounds(84,48,170,26);flat.setBounds(264,48,300,26);info.setBounds(574,48,getWidth()-580,26);
+  const int bw=(getWidth()-16)/13;int bx=8;for(auto*c:std::initializer_list<juce::Component*>{&in,&pl,&pa,&sp,&lp,&ps,&un,&rd,&by,&md,&bits,&rate,&chans}){c->setBounds(bx,80,bw-4,26);bx+=bw;}}
  void describe(){
   if(sel.empty())return;auto&n=track.notes[*sel.begin()];const double m=n.midi+n.offset;const int near=(int)std::lround(m);
   info.setText(noteName(near)+"  "+String((m-near)*100,0)+" ct  "+String(440*std::pow(2,(m-69)/12),1)+" Hz  "
@@ -176,12 +263,15 @@ struct Main:juce::AudioProcessorEditor,juce::Timer{
   flat.setValue(n.flat*100,juce::dontSendNotification);}
  void mouseDown(const juce::MouseEvent&e)override{
   grabKeyboardFocus();if(busy)return;before=track.notes;dragY=e.position.y;
+  waveDrag=e.position.y>=112&&e.position.y<top;
+  if(waveDrag){waveFrom=sampleAt(e.position.x);p.selA=p.selB=0;p.pos=waveFrom;play=(long)waveFrom;repaint();return;}
   const int i=hit(e.position);
-  if(i<0){sel.clear();if(e.position.x>left)play=(long)std::max(0.0,(viewStart+(e.position.x-left)/(getWidth()-left)*viewLen)*track.sr);}
+  if(i<0){sel.clear();if(e.position.x>left){p.selA=p.selB=0;p.pos=sampleAt(e.position.x);play=(long)p.pos.load();}}
   else if(e.mods.isCommandDown()){if(!sel.erase(i))sel.insert(i);}
   else if(!sel.count(i))sel={i};
   describe();repaint();}
  void mouseDrag(const juce::MouseEvent&e)override{
+  if(waveDrag){const double v=sampleAt(e.position.x);if(std::abs(e.getDistanceFromDragStartX())>4){p.selA=(long)std::min(v,waveFrom);p.selB=(long)std::max(v,waveFrom);p.pos=(double)p.selA;repaint();}return;}
   if(busy||sel.empty()||before.size()!=track.notes.size())return;
   const double d=(dragY-e.position.y)/rowH();
   for(int i:sel){auto&n=track.notes[i];double target=n.midi+before[i].offset+d;
@@ -189,7 +279,7 @@ struct Main:juce::AudioProcessorEditor,juce::Timer{
    else if(snap.getToggleState()&&std::abs(e.getDistanceFromDragStartY())>3)target=nearest(target);
    n.offset=std::abs(e.getDistanceFromDragStartY())>3?target-n.midi:before[i].offset;}
   describe();repaint();}
- void mouseUp(const juce::MouseEvent&)override{if(!busy)commit();}
+ void mouseUp(const juce::MouseEvent&)override{if(!busy&&!waveDrag)commit();waveDrag=false;}
  void mouseDoubleClick(const juce::MouseEvent&e)override{ // separar nota
   const int i=busy?-1:hit(e.position);if(i<0)return;
   const int f=int((viewStart+(e.position.x-left)/(getWidth()-left)*viewLen)*track.sr/track.hop);
@@ -214,12 +304,14 @@ struct Main:juce::AudioProcessorEditor,juce::Timer{
   else return false;return true;}
  void timerCallback()override{
   const int c=p.cap;busy=c==4;
+  save.setButtonText(p.exporting?"Cancelar":"Exportar WAV");by.setToggleState(p.bypass->get(),juce::dontSendNotification);
+  if(seenStatus!=p.statusId){seenStatus=p.statusId;info.setText(p.status,juce::dontSendNotification);}
   open.setButtonText(c==0?"Capturar":c==1?"Pulsa PLAY...":c==2?"Detener captura":"Analizando...");
   if(seen!=p.revision){seen=p.revision;sel.clear();viewStart=0;key.setSelectedId(p.keyId,juce::dontSendNotification);scale.setSelectedId(p.scaleId,juce::dontSendNotification);
    lo=127;hi=0;for(auto&n:track.notes){lo=std::min(lo,(int)n.midi-5);hi=std::max(hi,(int)n.midi+6);}
    if(track.notes.empty()){lo=48;hi=72;}
    info.setText(juce::String((int)track.notes.size())+" notas",juce::dontSendNotification);repaint();}
-  if(shown!=play){shown=play;const double t=shown/track.sr;if(p.rolling&&(t<viewStart||t>viewStart+viewLen))viewStart=t;repaint();}}
+  if(shown!=play){shown=play;const double t=shown/track.sr;if((p.rolling||p.preview)&&(t<viewStart||t>viewStart+viewLen))viewStart=t;repaint();}}
 };
 juce::AudioProcessorEditor*Processor::createEditor(){return new Main(*this);}
 juce::AudioProcessor*JUCE_CALLTYPE createPluginFilter(){return new Processor();}
