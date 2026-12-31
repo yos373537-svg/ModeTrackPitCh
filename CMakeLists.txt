@@ -13,3 +13,10 @@ juce_add_plugin(PitCh COMPANY_NAME "ModeTrack Audio Tools" PRODUCT_NAME "ModeTra
 target_sources(PitCh PRIVATE Plugin.cpp)
 target_compile_definitions(PitCh PUBLIC JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_VST3_CAN_REPLACE_VST2=0)
 target_link_libraries(PitCh PRIVATE juce::juce_audio_utils juce::juce_dsp PUBLIC juce::juce_recommended_config_flags)
+
+# Editor manual de notas (programa independiente)
+juce_add_gui_app(PitChEditor PRODUCT_NAME "ModeTrack PitCh Editor" COMPANY_NAME "ModeTrack Audio Tools")
+target_sources(PitChEditor PRIVATE App.cpp)
+target_compile_definitions(PitChEditor PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_USE_MP3AUDIOFORMAT=1)
+target_link_libraries(PitChEditor PRIVATE juce::juce_audio_utils PUBLIC juce::juce_recommended_config_flags)
+set_target_properties(PitChEditor PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/PitCh_artefacts/$<CONFIG>/Editor")
